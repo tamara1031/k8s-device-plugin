@@ -106,8 +106,10 @@ func main() {
 	}
 	var pulse int
 	var resourceNamingStrategy string
+	var replicasPerGPU int
 	flag.IntVar(&pulse, "pulse", 0, "time between health check polling in seconds.  Set to 0 to disable.")
 	flag.StringVar(&resourceNamingStrategy, "resource_naming_strategy", "single", "Resource strategy to be used: single or mixed")
+	flag.IntVar(&replicasPerGPU, "devs-per-gpu", 1, "Number of virtual GPU devices reported to Kubelet per physical GPU (enables GPU oversubscription / time-slicing). Default 1 disables oversubscription.")
 	// this is also needed to enable glog usage in dpm
 	flag.Parse()
 	strategy, err := ParseStrategy(resourceNamingStrategy)
@@ -121,8 +123,9 @@ func main() {
 	}
 
 	l := plugin.AMDGPULister{
-		ResUpdateChan: make(chan dpm.PluginNameList),
-		Heartbeat:     make(chan bool),
+		ResUpdateChan:  make(chan dpm.PluginNameList),
+		Heartbeat:      make(chan bool),
+		ReplicasPerGPU: replicasPerGPU,
 	}
 	manager := dpm.NewManager(&l)
 

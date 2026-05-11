@@ -37,6 +37,30 @@ import (
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
+// replicaSep is the separator used to form virtual device IDs from physical IDs.
+// Chosen to be safe against PCI address format (e.g. 0000:03:00.0) and platform names.
+const replicaSep = "::"
+
+// virtualDevID returns the Kubelet-visible device ID for a given physical GPU and replica index.
+// When replicaCount is 1 the physical ID is returned unchanged for backward compatibility.
+func virtualDevID(physicalID string, replica, replicaCount int) string {
+	if replicaCount <= 1 {
+		return physicalID
+	}
+	return fmt.Sprintf("%s%s%d", physicalID, replicaSep, replica)
+}
+
+// physicalDevID strips the replica suffix added by virtualDevID to recover the physical GPU ID.
+func physicalDevID(virtualID string, replicaCount int) string {
+	if replicaCount <= 1 {
+		return virtualID
+	}
+	if idx := strings.LastIndex(virtualID, replicaSep); idx != -1 {
+		return virtualID[:idx]
+	}
+	return virtualID
+}
+
 // Plugin is identical to DevicePluginServer interface of device plugin API.
 type AMDGPUPlugin struct {
 	AMDGPUs            map[string]map[string]interface{}
@@ -45,6 +69,14 @@ type AMDGPUPlugin struct {
 	Resource           string
 	devAllocator       allocator.Policy
 	allocatorInitError bool
+	ReplicasPerGPU     int
+}
+
+func (p *AMDGPUPlugin) replicaCount() int {
+	if p.ReplicasPerGPU <= 1 {
+		return 1
+	}
+	return p.ReplicasPerGPU
 }
 
 type AMDGPUPluginOption func(*AMDGPUPlugin)
@@ -74,6 +106,12 @@ func WithResource(res string) AMDGPUPluginOption {
 	}
 }
 
+func WithReplicasPerGPU(n int) AMDGPUPluginOption {
+	return func(p *AMDGPUPlugin) {
+		p.ReplicasPerGPU = n
+	}
+}
+
 // Start is an optional interface that could be implemented by plugin.
 // If case Start is implemented, it will be executed by Manager after
 // plugin instantiation and before its registration to kubelet. This
@@ -82,6 +120,10 @@ func WithResource(res string) AMDGPUPluginOption {
 func (p *AMDGPUPlugin) Start() error {
 	p.signal = make(chan os.Signal, 1)
 	signal.Notify(p.signal, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
+	if p.replicaCount() > 1 {
+		glog.Infof("Replica mode: %d virtual GPUs per physical GPU — skipping allocator init", p.replicaCount())
+		return nil
+	}
 	err := p.devAllocator.Init(getDevices(), "")
 	if err != nil {
 		glog.Errorf("allocator init failed. Falling back to kubelet default allocation. Error %v", err)
@@ -208,7 +250,7 @@ func simpleHealthCheck() bool {
 // GetDevicePluginOptions returns options to be communicated with Device
 // Manager
 func (p *AMDGPUPlugin) GetDevicePluginOptions(ctx context.Context, e *pluginapi.Empty) (*pluginapi.DevicePluginOptions, error) {
-	if p.allocatorInitError {
+	if p.allocatorInitError || p.replicaCount() > 1 {
 		return &pluginapi.DevicePluginOptions{}, nil
 	}
 	return &pluginapi.DevicePluginOptions{
@@ -230,9 +272,10 @@ func (p *AMDGPUPlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin
 
 	p.AMDGPUs = amdgpu.GetAMDGPUs()
 
-	glog.Infof("Found %d AMDGPUs", len(p.AMDGPUs))
+	rc := p.replicaCount()
+	glog.Infof("Found %d AMDGPUs (reporting %d virtual devices each)", len(p.AMDGPUs), rc)
 
-	devs := make([]*pluginapi.Device, len(p.AMDGPUs))
+	devs := make([]*pluginapi.Device, 0, len(p.AMDGPUs)*rc)
 	var isHomogeneous bool
 	isHomogeneous = amdgpu.IsHomogeneous()
 	// Initialize a map to store partitionType based device list
@@ -241,15 +284,7 @@ func (p *AMDGPUPlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin
 	if isHomogeneous {
 		// limit scope for hwloc
 		func() {
-			i := 0
 			for id, device := range p.AMDGPUs {
-				dev := &pluginapi.Device{
-					ID:     id,
-					Health: pluginapi.Healthy,
-				}
-				devs[i] = dev
-				i++
-
 				numas := []int64{int64(device["numaNode"].(int))}
 				glog.Infof("Watching GPU with bus ID: %s NUMA Node: %+v", id, numas)
 
@@ -259,9 +294,14 @@ func (p *AMDGPUPlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin
 						ID: int64(v),
 					}
 				}
+				topo := &pluginapi.TopologyInfo{Nodes: numaNodes}
 
-				dev.Topology = &pluginapi.TopologyInfo{
-					Nodes: numaNodes,
+				for r := 0; r < rc; r++ {
+					devs = append(devs, &pluginapi.Device{
+						ID:       virtualDevID(id, r, rc),
+						Health:   pluginapi.Healthy,
+						Topology: topo,
+					})
 				}
 			}
 		}()
@@ -269,13 +309,7 @@ func (p *AMDGPUPlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin
 	} else {
 		func() {
 			for id, device := range p.AMDGPUs {
-				dev := &pluginapi.Device{
-					ID:     id,
-					Health: pluginapi.Healthy,
-				}
-				// Append a device belonging to a certain partition type to its respective list
 				partitionType := device["computePartitionType"].(string) + "_" + device["memoryPartitionType"].(string)
-				resourceTypeDevs[partitionType] = append(resourceTypeDevs[partitionType], dev)
 
 				numas := []int64{int64(device["numaNode"].(int))}
 				glog.Infof("Watching GPU with bus ID: %s NUMA Node: %+v", id, numas)
@@ -286,9 +320,16 @@ func (p *AMDGPUPlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin
 						ID: int64(v),
 					}
 				}
+				topo := &pluginapi.TopologyInfo{Nodes: numaNodes}
 
-				dev.Topology = &pluginapi.TopologyInfo{
-					Nodes: numaNodes,
+				for r := 0; r < rc; r++ {
+					dev := &pluginapi.Device{
+						ID:       virtualDevID(id, r, rc),
+						Health:   pluginapi.Healthy,
+						Topology: topo,
+					}
+					// Append a device belonging to a certain partition type to its respective list
+					resourceTypeDevs[partitionType] = append(resourceTypeDevs[partitionType], dev)
 				}
 			}
 		}()
@@ -335,6 +376,9 @@ loop:
 // devicemanager. It is only designed to help the devicemanager make a more
 // informed allocation decision when possible.
 func (p *AMDGPUPlugin) GetPreferredAllocation(ctx context.Context, req *pluginapi.PreferredAllocationRequest) (*pluginapi.PreferredAllocationResponse, error) {
+	if p.replicaCount() > 1 {
+		return &pluginapi.PreferredAllocationResponse{}, nil
+	}
 	response := &pluginapi.PreferredAllocationResponse{}
 	for _, req := range req.ContainerRequests {
 		allocated_ids, err := p.devAllocator.Allocate(req.AvailableDeviceIDs, req.MustIncludeDeviceIDs, int(req.AllocationSize))
@@ -357,6 +401,7 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 	var response pluginapi.AllocateResponse
 	var car pluginapi.ContainerAllocateResponse
 	var dev *pluginapi.DeviceSpec
+	rc := p.replicaCount()
 
 	for _, req := range r.ContainerRequests {
 		car = pluginapi.ContainerAllocateResponse{}
@@ -369,10 +414,18 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 		dev.Permissions = "rw"
 		car.Devices = append(car.Devices, dev)
 
+		// In replica mode multiple virtual IDs may map to the same physical GPU;
+		// skip duplicates to avoid mounting the same device node twice.
+		seen := make(map[string]bool)
 		for _, id := range req.DevicesIDs {
 			glog.Infof("Allocating device ID: %s", id)
+			physID := physicalDevID(id, rc)
+			if seen[physID] {
+				continue
+			}
+			seen[physID] = true
 
-			for k, v := range p.AMDGPUs[id] {
+			for k, v := range p.AMDGPUs[physID] {
 				// Map struct previously only had 'card' and 'renderD' and only those are paths to be appended as before
 				if k != "card" && k != "renderD" {
 					continue
@@ -396,9 +449,10 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 // implementation of this interface to NewManager function. Manager will use it to obtain resource
 // namespace, monitor available resources and instantate a new plugin for them.
 type AMDGPULister struct {
-	ResUpdateChan chan dpm.PluginNameList
-	Heartbeat     chan bool
-	Signal        chan os.Signal
+	ResUpdateChan  chan dpm.PluginNameList
+	Heartbeat      chan bool
+	Signal         chan os.Signal
+	ReplicasPerGPU int
 }
 
 // GetResourceNamespace must return namespace (vendor ID) of implemented Lister. e.g. for
@@ -433,6 +487,7 @@ func (l *AMDGPULister) NewPlugin(resourceLastName string) dpm.PluginInterface {
 		WithHeartbeat(l.Heartbeat),
 		WithResource(resourceLastName),
 		WithAllocator(allocator.NewBestEffortPolicy()),
+		WithReplicasPerGPU(l.ReplicasPerGPU),
 	}
 	return NewAMDGPUPlugin(options...)
 }
