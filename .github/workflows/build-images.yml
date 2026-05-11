@@ -47,6 +47,7 @@ jobs:
             echo "lb=${IMAGE}:labeller-preview,${IMAGE}:labeller-preview-${SHORT}" >> "$GITHUB_OUTPUT"
           fi
 
+
       - name: Build and push device plugin
         uses: docker/build-push-action@v6
         with:
